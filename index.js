@@ -5128,6 +5128,208 @@ app.post('/media/download', authenticate, async (req, res) => {
     }
 });
 
+/**
+ * GET /sessions/:sessionKey/contact-profile?jid=...
+ * Safely fetches live WhatsApp About/status, Business Profile, and profile picture URL.
+ */
+app.get('/sessions/:sessionKey/contact-profile', authenticate, async (req, res) => {
+    const rawSessionKey = String(req.params.sessionKey || '').trim();
+    const rawUserId =
+        req.query?.user_id ??
+        (rawSessionKey && rawSessionKey !== 'default'
+            ? rawSessionKey.replace(/^user_/, '')
+            : null);
+
+    const activeSession = sessionManager.resolveActiveSession(rawUserId);
+    const sock = activeSession?.sock;
+
+    if (!sock || activeSession?.status !== 'connected') {
+        return res.status(503).json({
+            ok: false,
+            offline: true,
+            error: 'No active WhatsApp session connected.',
+        });
+    }
+
+    const rawTarget = String(req.query?.jid || req.query?.phone || '').trim();
+    if (!rawTarget) {
+        return res.status(400).json({
+            ok: false,
+            error: 'Missing jid or phone query parameter.',
+        });
+    }
+
+    let targetJid = rawTarget;
+    if (isLidJid(targetJid)) {
+        try {
+            const resolvedPn = await resolvePhoneFromJid(targetJid, null, sock, activeSession.authFolder);
+            if (resolvedPn) {
+                const digits = String(resolvedPn).replace(/\D/g, '');
+                if (digits) targetJid = `${digits}@s.whatsapp.net`;
+            }
+        } catch (_) {}
+    } else if (!targetJid.includes('@')) {
+        const digits = targetJid.replace(/\D/g, '');
+        if (digits) targetJid = `${digits}@s.whatsapp.net`;
+    }
+
+    let about = null;
+    let isBusiness = false;
+    let businessProfile = null;
+    let avatarUrl = null;
+
+    // 1. About / Status text
+    if (typeof sock.fetchStatus === 'function' && !targetJid.endsWith('@g.us')) {
+        try {
+            const statusRes = await withTimeout(sock.fetchStatus(targetJid), 3000);
+            const firstItem = Array.isArray(statusRes) ? statusRes[0] : statusRes;
+            const rawStatus =
+                typeof firstItem?.status === 'string'
+                    ? firstItem.status
+                    : typeof firstItem?.status?.status === 'string'
+                        ? firstItem.status.status
+                        : typeof firstItem === 'string'
+                            ? firstItem
+                            : null;
+            if (rawStatus && rawStatus.trim() !== '') {
+                about = rawStatus.trim();
+            }
+        } catch (_) {
+            // Privacy settings or unsupported contact — safely ignore
+        }
+    }
+
+    // 2. Business Profile
+    if (typeof sock.getBusinessProfile === 'function' && !targetJid.endsWith('@g.us')) {
+        try {
+            const bp = await withTimeout(sock.getBusinessProfile(targetJid), 3000);
+            if (bp && typeof bp === 'object') {
+                const description = typeof bp.description === 'string' && bp.description.trim() !== '' ? bp.description.trim() : null;
+                const category =
+                    typeof bp.category === 'string' && bp.category.trim() !== ''
+                        ? bp.category.trim()
+                        : Array.isArray(bp.categories) && bp.categories[0]
+                            ? String(bp.categories[0]?.name || bp.categories[0]).trim() || null
+                            : null;
+                const email = typeof bp.email === 'string' && bp.email.trim() !== '' ? bp.email.trim() : null;
+                const address = typeof bp.address === 'string' && bp.address.trim() !== '' ? bp.address.trim() : null;
+
+                let websites = [];
+                const rawWebsites = bp.website || bp.websites || [];
+                if (Array.isArray(rawWebsites)) {
+                    websites = rawWebsites
+                        .map((w) => String(w || '').trim())
+                        .filter((w) => w !== '');
+                } else if (typeof rawWebsites === 'string' && rawWebsites.trim() !== '') {
+                    websites = [rawWebsites.trim()];
+                }
+
+                const businessHours = bp.business_hours && typeof bp.business_hours === 'object' ? bp.business_hours : null;
+
+                const hasBusinessData = Boolean(
+                    description || category || email || address || websites.length > 0 || businessHours || bp.wid
+                );
+
+                if (hasBusinessData) {
+                    isBusiness = true;
+                    businessProfile = {
+                        description,
+                        category,
+                        email,
+                        websites,
+                        address,
+                        business_hours: businessHours,
+                    };
+                }
+            }
+        } catch (_) {
+            // Not a business account or privacy restricted — safely ignore
+        }
+    }
+
+    // 3. Fresh Profile Picture URL
+    if (typeof sock.profilePictureUrl === 'function') {
+        try {
+            const pic = await withTimeout(sock.profilePictureUrl(targetJid, 'image'), 3000);
+            if (typeof pic === 'string' && pic.trim() !== '') {
+                avatarUrl = pic.trim();
+            }
+        } catch (_) {
+            // Hidden or missing avatar — safely ignore
+        }
+    }
+
+    return res.status(200).json({
+        ok: true,
+        jid: targetJid,
+        about,
+        is_business: isBusiness,
+        business_profile: businessProfile,
+        avatar_url: avatarUrl,
+    });
+});
+
+/**
+ * POST /sessions/:sessionKey/block
+ * Body: { jid?: string, phone?: string, action: 'block' | 'unblock' }
+ */
+app.post('/sessions/:sessionKey/block', authenticate, async (req, res) => {
+    const rawSessionKey = String(req.params.sessionKey || '').trim();
+    const rawUserId =
+        req.body?.user_id ??
+        (rawSessionKey && rawSessionKey !== 'default'
+            ? rawSessionKey.replace(/^user_/, '')
+            : null);
+
+    const activeSession = sessionManager.resolveActiveSession(rawUserId);
+    const sock = activeSession?.sock;
+
+    if (!sock || activeSession?.status !== 'connected') {
+        return res.status(503).json({
+            ok: false,
+            offline: true,
+            error: 'No active WhatsApp session connected.',
+        });
+    }
+
+    const action = String(req.body?.action || '').toLowerCase() === 'unblock' ? 'unblock' : 'block';
+    const rawTarget = String(req.body?.jid || req.body?.phone || '').trim();
+    if (!rawTarget) {
+        return res.status(400).json({
+            ok: false,
+            error: 'Missing jid or phone in request body.',
+        });
+    }
+
+    let targetJid = rawTarget;
+    if (!targetJid.includes('@')) {
+        const digits = targetJid.replace(/\D/g, '');
+        if (digits) targetJid = `${digits}@s.whatsapp.net`;
+    }
+
+    try {
+        if (typeof sock.updateBlockStatus !== 'function') {
+            return res.status(501).json({
+                ok: false,
+                error: 'Block status update is not supported by this Baileys version.',
+            });
+        }
+
+        await withTimeout(sock.updateBlockStatus(targetJid, action), 5000);
+
+        return res.status(200).json({
+            ok: true,
+            jid: targetJid,
+            action,
+        });
+    } catch (error) {
+        return res.status(502).json({
+            ok: false,
+            error: error?.message || `Failed to ${action} contact on WhatsApp.`,
+        });
+    }
+});
+
 function rawPhoneToDigits(phone) {
     return String(phone || '').replace(/\D/g, '');
 }
