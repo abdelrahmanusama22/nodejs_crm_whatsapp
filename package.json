@@ -24,5 +24,10 @@
   },
   "devDependencies": {
     "chokidar": "^5.0.0"
+  },
+  "allowScripts": {
+    "ffmpeg-static@5.3.0": true,
+    "protobufjs@7.6.6": true,
+    "@whiskeysockets/baileys@7.0.0-rc14": true
   }
 }
